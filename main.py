@@ -9,6 +9,10 @@ Perubahan dari versi sebelumnya:
 """
 
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.responses import FileResponse
+from pathlib import Path
+import hashlib
+import os
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
@@ -120,6 +124,108 @@ def sign_data(private_key_pem: str, data: dict) -> str:
     data_bytes = json.dumps(data, sort_keys=True).encode("utf-8")
     signature = private_key.sign(data_bytes, padding.PKCS1v15(), hashes.SHA256())
     return base64.b64encode(signature).decode("utf-8")
+
+
+# ─────────────────────────────────────────────────────────────
+# HARDWARE ID CHECKER  [B-53]
+#
+# Lisensi terikat ke hardware_fingerprint mesin target. Untuk menerbitkan
+# lisensi, penerbit butuh fingerprint dari mesin itu -- jadi checker-nya harus
+# bisa diunduh, disalin ke server target, lalu dijalankan di sana.
+#
+# ⚠️ SATU HAL YANG PALING MUDAH SALAH:
+# Kalau aplikasi target berjalan di DALAM DOCKER, checker WAJIB dijalankan di
+# dalam container yang sama, BUKAN di host. Alasannya fingerprint dihitung dari
+#   board_uuid | cpu_id | mac_address | disk_serial | ram_gb
+# dan di dalam container `mac_address` (MAC virtual) serta `board_uuid`
+# (/etc/machine-id) BERBEDA dari host. Fingerprint host tidak akan pernah cocok
+# dengan yang dilihat aplikasi, dan hasilnya HTTP 403 di semua endpoint.
+#
+# Script-nya TIDAK digandakan ke repo ini: ia dibaca dari satu berkas sumber
+# (hardwareID/hardware_id.py) lewat env HARDWARE_ID_SCRIPT. Menggandakan berarti
+# rumus fingerprint punya salinan ketiga -- dan kalau salah satu berubah,
+# lisensi diam-diam tidak cocok.
+# ─────────────────────────────────────────────────────────────
+
+HARDWARE_ID_SCRIPT = os.getenv("HARDWARE_ID_SCRIPT", "/app/hardware_id.py")
+
+
+@app.get("/api/hardware-id/script", summary="Unduh script pengecek Hardware ID")
+def download_hardware_id_script():
+    """
+    Unduh `hardware_id.py` untuk dijalankan di mesin/container target.
+
+    Cara pakai di server target:
+        # kalau aplikasi jalan langsung di host
+        python3 hardware_id.py --json
+
+        # kalau aplikasi jalan di Docker (WAJIB dari dalam container)
+        docker compose cp hardware_id.py kai-be:/app/hardware_id.py
+        docker compose exec kai-be python hardware_id.py --json
+    """
+    path = Path(HARDWARE_ID_SCRIPT)
+    if not path.is_file():
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Script hardware id tidak ditemukan di '{path}'. "
+                "Set env HARDWARE_ID_SCRIPT, atau pastikan compose me-mount "
+                "hardwareID/hardware_id.py ke path tersebut."
+            ),
+        )
+    return FileResponse(
+        path=str(path),
+        media_type="text/x-python",
+        filename="hardware_id.py",
+    )
+
+
+@app.post("/api/hardware-id/verify", summary="Cek hasil hardware id yang di-paste")
+def verify_hardware_id(payload: dict):
+    """
+    Terima JSON keluaran `hardware_id.py`, hitung ulang fingerprint-nya, dan
+    bandingkan dengan nilai yang dilaporkan.
+
+    Gunanya menangkap JSON yang ter-copy sebagian atau sudah diubah SEBELUM
+    lisensi terlanjut diterbitkan -- kalau salah, aplikasi target akan 403 dan
+    penyebabnya sulit dilacak.
+    """
+    required = ["board_uuid", "cpu_id", "mac_address", "disk_serial", "ram_gb"]
+    missing = [f for f in required if f not in payload]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Field wajib tidak ada: {missing}. Pastikan seluruh output JSON di-copy.",
+        )
+
+    # Rumus HARUS identik dengan hardwareID/hardware_id.py dan
+    # kai-be/src/utils/dependecies.py -- kalau salah satu berubah, lisensi
+    # tidak akan cocok.
+    raw = "|".join(str(payload.get(f, "")) for f in required)
+    computed = hashlib.sha256(raw.encode()).hexdigest()
+    reported = payload.get("hardware_fingerprint")
+
+    warnings = []
+    unknown = [f for f in required if str(payload.get(f, "")).lower() == "unknown"]
+    if unknown:
+        warnings.append(
+            f"Field berikut bernilai 'unknown': {unknown}. Fingerprint tetap sah, "
+            "tapi jadi kurang unik -- pastikan ini memang dari mesin yang benar."
+        )
+    if str(payload.get("mac_address", "")).lower() != "unknown":
+        warnings.append(
+            "Fingerprint ikut bergantung pada MAC address. Kalau adapter jaringan "
+            "diganti (atau container dibuat ulang tanpa MAC tetap), lisensi akan "
+            "berhenti berlaku dan perlu diterbitkan ulang."
+        )
+
+    return {
+        "match": (reported == computed) if reported else None,
+        "reported_fingerprint": reported,
+        "computed_fingerprint": computed,
+        "os_info": payload.get("os_info"),
+        "warnings": warnings,
+    }
 
 
 # ─────────────────────────────────────────────────────────────

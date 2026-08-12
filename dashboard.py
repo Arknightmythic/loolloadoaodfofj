@@ -3,20 +3,108 @@ dashboard.py  ──  Streamlit UI untuk Centralized License Manager (Hardware-B
 """
 
 import json
+import os
 import streamlit as st
 import requests
 import pandas as pd
 
-API_BASE_URL = "http://localhost:8000/api"
+# [B-53] Dulu di-hardcode ke http://localhost:8000/api. Di Docker, dashboard
+# dan API berjalan di container BERBEDA, jadi 'localhost' menunjuk ke dirinya
+# sendiri dan dashboard tidak akan pernah menemukan API.
+API_BASE_URL = os.getenv("LICENSE_API_BASE_URL", "http://localhost:8000/api")
 
 st.set_page_config(page_title="License Manager", page_icon="🔐", layout="wide")
 st.title("🔐 Centralized License Manager — Hardware Bound")
+st.sidebar.caption(f"API: {API_BASE_URL}")
 
 menu = st.sidebar.radio("Menu Navigasi", [
     "Daftar Aplikasi & Lisensi",
     "Setup Aplikasi Baru",
     "Generate Lisensi Klien",
+    "Hardware ID Checker",
 ])
+
+# ─────────────────────────────────────────────────────────────
+# HARDWARE ID CHECKER  [B-53]
+# ─────────────────────────────────────────────────────────────
+if menu == "Hardware ID Checker":
+    st.header("🖥️ Hardware ID Checker")
+    st.write(
+        "Unduh script ini, jalankan di **mesin target**, lalu tempelkan hasil "
+        "JSON-nya di bawah untuk diverifikasi sebelum lisensi diterbitkan."
+    )
+
+    st.error(
+        "**PALING SERING SALAH:** kalau aplikasi target berjalan di dalam "
+        "**Docker**, script ini WAJIB dijalankan **dari dalam container**, "
+        "bukan di host.\n\n"
+        "Fingerprint dihitung dari `board_uuid | cpu_id | mac_address | "
+        "disk_serial | ram_gb`. Di dalam container, MAC address dan "
+        "`/etc/machine-id` **berbeda** dari host — jadi fingerprint host tidak "
+        "akan pernah cocok, dan aplikasi akan menolak semua request dengan "
+        "HTTP 403."
+    )
+
+    try:
+        resp = requests.get(f"{API_BASE_URL}/hardware-id/script", timeout=15)
+        if resp.status_code == 200:
+            st.download_button(
+                "⬇️ Unduh hardware_id.py",
+                data=resp.content,
+                file_name="hardware_id.py",
+                mime="text/x-python",
+            )
+        else:
+            st.warning(f"Script belum tersedia di API (HTTP {resp.status_code}): {resp.text[:200]}")
+    except Exception as e:
+        st.warning(f"Tidak bisa menghubungi API: {e}")
+
+    st.subheader("Cara menjalankan di server target")
+    st.code(
+        "# A. Aplikasi jalan LANGSUNG di host\n"
+        "python3 hardware_id.py --json\n\n"
+        "# B. Aplikasi jalan di DOCKER  <-- pakai ini untuk deployment KAI POC\n"
+        "docker compose cp hardware_id.py kai-be:/app/hardware_id.py\n"
+        "docker compose exec kai-be python hardware_id.py --json\n\n"
+        "# atau lewat skrip bantu yang sudah disediakan:\n"
+        "./kai.sh hwid",
+        language="bash",
+    )
+
+    st.subheader("Tempelkan hasil JSON-nya")
+    raw = st.text_area("Output JSON dari hardware_id.py", height=220,
+                       placeholder='{\n  "cpu_id": "...",\n  "mac_address": "...",\n  ...\n}')
+    if st.button("Verifikasi"):
+        try:
+            payload = json.loads(raw)
+        except Exception as e:
+            st.error(f"JSON tidak valid: {e}")
+        else:
+            try:
+                r = requests.post(f"{API_BASE_URL}/hardware-id/verify", json=payload, timeout=15)
+                if r.status_code != 200:
+                    st.error(f"HTTP {r.status_code}: {r.text[:300]}")
+                else:
+                    d = r.json()
+                    if d.get("match") is True:
+                        st.success("✅ Fingerprint cocok dengan hasil hitung ulang.")
+                    elif d.get("match") is False:
+                        st.error(
+                            "❌ Fingerprint TIDAK cocok dengan hasil hitung ulang. "
+                            "JSON kemungkinan ter-copy sebagian atau sudah diubah."
+                        )
+                    else:
+                        st.info("JSON tidak memuat `hardware_fingerprint`; dihitung dari field lain.")
+                    st.code(d.get("computed_fingerprint", ""), language="text")
+                    st.caption("Nilai inilah yang dipakai saat men-generate lisensi.")
+                    if d.get("os_info"):
+                        st.write(f"OS target: `{d['os_info']}`")
+                    for w in d.get("warnings") or []:
+                        st.warning(w)
+            except Exception as e:
+                st.error(f"Gagal menghubungi API: {e}")
+
+    st.stop()
 
 
 # ─────────────────────────────────────────────────────────────

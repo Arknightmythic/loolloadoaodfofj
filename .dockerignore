@@ -1,0 +1,17 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+.git/
+.gitignore
+
+# Private key issuer ada di DATABASE, tapi .env memuat DATABASE_URL.
+# Jangan pernah dibakar ke image.
+.env
+.env.*
+
+*.log
+*.md
+Dockerfile
+docker-compose*.yml
