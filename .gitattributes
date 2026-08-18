@@ -1,0 +1,4 @@
+# Berkas ini dijalankan di dalam container Linux. Akhir baris dipaksa LF supaya
+# checkout di Windows tidak menyelipkan CR yang ikut terbawa saat di-mount.
+* text=auto eol=lf
+*.py text eol=lf
